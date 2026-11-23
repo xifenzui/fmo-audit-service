@@ -858,6 +858,7 @@
       } else {
         sum.className = '';
         sum.textContent = `在线 ${d.total} 个客户端`;
+        if (d.device_limit) sum.textContent += ` · 同一用户最多 ${d.device_limit} 台`;
         upd.textContent = `（数据更新于 ${d.updated_at || '-'}，每 60 秒采集一次）`;
         upd.style.color = '#999';
         upd.style.fontSize = '12px';
@@ -873,8 +874,14 @@
         const tr = document.createElement('tr');
         const banned = blMap && blMap[r.name];
         const name = r.name || r.clientid;   // 匿名显示 clientid
+        // 同 UID 多设备：与策略上限对比，超限行标红提示（仅展示，处置由后台按确认时长执行）
+        const multi = r.uid_online > 1;
+        const over = !!r.over_limit;
+        const badge = multi
+          ? `<span class="ban-badge" style="background:${over ? '#c62828' : '#e65100'};color:#fff">${over ? '超出上限' : `同 UID ${r.uid_online} 台`}</span>`
+          : '';
         tr.innerHTML = `
-          <td>${esc(name)}${banned ? '<span class="ban-badge">已拉黑</span>' : ''}${r.uid ? `（${esc(r.uid)}）` : ''}</td>
+          <td>${esc(name)}${r.uid ? `（${esc(r.uid)}）` : ''}${banned ? '<span class="ban-badge">已拉黑</span>' : ''}${badge ? ' ' + badge : ''}</td>
           <td class="mono">${esc(r.clientid)}</td>
           <td class="mono">${esc(r.ip || '-')}</td>
           <td title="在线时长：${esc(fmtDur(r.connected_at))}">${fmtTs(r.connected_at)}</td>
@@ -1102,6 +1109,65 @@
     };
     $('ic-enable').onclick = () => setIc(true);
     $('ic-disable').onclick = () => setIc(false);
+
+    // ---- 多设备登录限制（按 UID；滑杆/时机变更即保存）----
+    let dlSaving = false, dlPending = false;
+    const dlDelayLabel = sec => sec === 0 ? '立即封禁' : `持续 ${sec === 180 ? '3 分钟' : sec + ' 秒'}后封禁`;
+    function renderDl(d) {
+      if (typeof d.allowed === 'number') {
+        $('dl-range').value = d.allowed;
+        $('dl-status').textContent = `${d.allowed} 台`;
+      }
+      if (typeof d.ban_delay_seconds === 'number') {
+        $('dl-delay-status').textContent = dlDelayLabel(d.ban_delay_seconds);
+        document.querySelectorAll('input[name="dl-delay"]').forEach(r => {
+          r.checked = parseInt(r.value, 10) === d.ban_delay_seconds;
+        });
+      }
+    }
+    (async () => {
+      try { renderDl(await api('api/device-limit')); } catch (e) { /* 401 */ }
+    })();
+    async function saveDl() {
+      if (dlSaving) { dlPending = true; return; }
+      dlSaving = true;
+      const msg = $('dl-msg');
+      msg.className = 'form-msg';
+      msg.textContent = '保存中…';
+      const allowed = parseInt($('dl-range').value, 10);
+      const checked = document.querySelector('input[name="dl-delay"]:checked');
+      const delay = checked ? parseInt(checked.value, 10) : 180;
+      try {
+        const d = await api('api/device-limit', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ allowed, ban_delay_seconds: delay })
+        });
+        if (d.ok) {
+          renderDl(d);
+          msg.className = 'form-msg ok';
+          msg.textContent = `已保存：允许 ${d.allowed} 台，${dlDelayLabel(d.ban_delay_seconds)}`;
+        } else {
+          msg.className = 'form-msg err';
+          msg.textContent = d.error || '保存失败';
+        }
+      } catch (e) {
+        msg.className = 'form-msg err';
+        msg.textContent = '保存失败：' + e.message;
+      } finally {
+        dlSaving = false;
+        if (dlPending) { dlPending = false; saveDl(); }
+      }
+    }
+    $('dl-range').oninput = () => { $('dl-status').textContent = `${$('dl-range').value} 台`; };
+    $('dl-range').onchange = saveDl;
+    document.querySelectorAll('input[name="dl-delay"]').forEach(r => { r.onchange = saveDl; });
+    $('dl-reset').onclick = () => {
+      $('dl-range').value = 3;
+      document.querySelectorAll('input[name="dl-delay"]').forEach(r => { r.checked = r.value === '180'; });
+      $('dl-status').textContent = '3 台';
+      $('dl-delay-status').textContent = dlDelayLabel(180);
+      saveDl();
+    };
 
     // ---- 版本与更新（OTA）----
     const upModeTxt = { self: '裸机/服务部署（支持自更新）', docker: 'Docker 容器（不支持自更新）', manual: '手动部署' };

@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 // ---- CLI 命令：--check 检查更新 / --update 执行更新（手动升级，替换后提示重启服务）----
 if (args.Contains("--check") || args.Contains("--update"))
@@ -75,6 +76,7 @@ var emqx = new EmqxClient();
 var auth = new AuthService(db);
 var health = new HostHealthCollector();
 var collector = new CollectorService(emqx, db, health, loggerFactory.CreateLogger<CollectorService>());
+var deviceLimit = new DeviceLimitService(emqx, db, settings, loggerFactory.CreateLogger<DeviceLimitService>());
 var topicIngest = new TopicIngestService(db);
 // 身份控制开关默认启用（最高保护）；从持久化配置恢复
 topicIngest.IdentityControlEnabled = settings.IdentityControlEnabled;
@@ -87,6 +89,7 @@ if (!string.IsNullOrEmpty(savedUrl) && !string.IsNullOrEmpty(savedKey) && !strin
 {
     emqx.SetCredentials(savedUrl, $"{savedKey}:{savedSecret}");
     collector.IsConfigured = true;
+    deviceLimit.IsConfigured = true;
 }
 
 builder.Services.AddSingleton(db);
@@ -96,6 +99,8 @@ builder.Services.AddSingleton(auth);
 builder.Services.AddSingleton(health);
 builder.Services.AddSingleton(collector);
 builder.Services.AddHostedService(sp => sp.GetRequiredService<CollectorService>());
+builder.Services.AddSingleton(deviceLimit);
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceLimitService>());
 builder.Services.AddSingleton(topicIngest);
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TopicIngestService>());
 AuditMailOptions? auditMailOptions = null;
@@ -250,6 +255,8 @@ app.MapGet("/api/status", () => Results.Json(new
     last_collect_ok = collector.LastCollectOk,
     last_error = collector.LastError,
     online_clients = collector.LastClientCount,
+    max_devices_per_uid = settings.MaxDevicesPerUid,
+    device_ban_delay_seconds = settings.DeviceBanDelaySeconds,
 }));
 
 app.MapPost("/api/setup", (SetupRequest req) =>
@@ -315,16 +322,77 @@ app.MapPost("/api/config", async (ConfigRequest req) =>
     settings.EmqxApiSecret = req.ApiSecret.Trim();
     settings.WizardDone = true;   // EMQX 连接成功 = 首次引导完成
     collector.IsConfigured = true;
+    deviceLimit.IsConfigured = true;
+    deviceLimit.ResetState();
     return Results.Json(new { ok = true });
 });
 
 app.MapPost("/api/config/disconnect", () =>
 {
     collector.IsConfigured = false;
+    deviceLimit.IsConfigured = false;
+    deviceLimit.ResetState();
     settings.EmqxUrl = "";
     settings.EmqxApiKey = "";
     settings.EmqxApiSecret = "";
     return Results.Json(new { ok = true });
+});
+
+// ---- 同 UID 多设备限制 API ----
+
+app.MapGet("/api/device-limit", () => Results.Json(new
+{
+    ok = true,
+    allowed = settings.MaxDevicesPerUid,
+    ban_delay_seconds = settings.DeviceBanDelaySeconds,
+    default_allowed = DeviceLimitPolicy.DefaultDevices,
+    default_ban_delay_seconds = DeviceLimitPolicy.DefaultDelaySeconds,
+    min_allowed = DeviceLimitPolicy.MinDevices,
+    max_allowed = DeviceLimitPolicy.MaxDevices,
+    delay_options = DeviceLimitPolicy.DelayOptions.Select(s => new
+    {
+        seconds = s,
+        label = s == DeviceLimitPolicy.ImmediateDelaySeconds
+            ? "立即封禁"
+            : $"持续 {DeviceLimitPolicy.DescribeDelay(s)}",
+    }),
+    applied_allowed = deviceLimit.LastCheckAt == null ? settings.MaxDevicesPerUid : deviceLimit.LastDeviceLimit,
+    applied_ban_delay_seconds = deviceLimit.LastCheckAt == null ? settings.DeviceBanDelaySeconds : deviceLimit.LastBanDelaySeconds,
+    last_check_at = deviceLimit.LastCheckAt?.ToString("yyyy-MM-dd HH:mm:ss"),
+    last_error = deviceLimit.LastError,
+    uids = deviceLimit.LastOverLimitUids.Select(kv => new { uid = kv.Key, online = kv.Value }),
+}));
+
+app.MapPost("/api/device-limit", async (DeviceLimitRequest req) =>
+{
+    var oldAllowed = settings.MaxDevicesPerUid;
+    var oldDelay = settings.DeviceBanDelaySeconds;
+    var allowed = req.Allowed.HasValue ? DeviceLimitPolicy.ClampDevices(req.Allowed.Value) : oldAllowed;
+    var delay = req.BanDelaySeconds.HasValue ? DeviceLimitPolicy.NormalizeDelay(req.BanDelaySeconds.Value) : oldDelay;
+
+    settings.MaxDevicesPerUid = allowed;
+    settings.DeviceBanDelaySeconds = delay;
+
+    // 保存后立刻按新策略检查一次；EMQX 暂时不可用也不影响配置落库
+    try
+    {
+        await deviceLimit.CheckNowAsync();
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"[DeviceLimit] 保存后立即检查失败: {ex.Message}");
+    }
+
+    return Results.Json(new
+    {
+        ok = true,
+        allowed,
+        ban_delay_seconds = delay,
+        clamped = req.Allowed.HasValue && allowed != req.Allowed.Value,
+        delay_clamped = req.BanDelaySeconds.HasValue && delay != req.BanDelaySeconds.Value,
+        min_allowed = DeviceLimitPolicy.MinDevices,
+        max_allowed = DeviceLimitPolicy.MaxDevices,
+    });
 });
 
 // ---- 排行榜 API ----
@@ -397,18 +465,24 @@ app.MapGet("/api/check", async () =>
 app.MapGet("/api/online", () =>
 {
     var list = collector.LastClients;
+    var uidOnline = deviceLimit.LastUidOnline;
+    var overLimit = deviceLimit.LastOverLimitUids;
     return Results.Json(new
     {
         ok = true,
         collecting = collector.IsConfigured,
         // 数据新鲜度：采集时间（本地）
         updated_at = collector.LastClientsAt?.ToString("yyyy-MM-dd HH:mm:ss"),
+        device_limit = deviceLimit.LastCheckAt == null ? settings.MaxDevicesPerUid : deviceLimit.LastDeviceLimit,
+        device_limit_checked_at = deviceLimit.LastCheckAt?.ToString("yyyy-MM-dd HH:mm:ss"),
         total = list.Count,
         rows = list.Select(c => new
         {
             // 呼号优先 client_attrs.callsign；username "undefined"（Erlang atom 序列化）归一为 null；都没有 → 匿名
             name = c.Callsign ?? NormalizeUser(c.Username),
             uid = c.Uid,
+            uid_online = string.IsNullOrEmpty(c.Uid) ? (int?)null : uidOnline.GetValueOrDefault(c.Uid),
+            over_limit = !string.IsNullOrEmpty(c.Uid) && overLimit.ContainsKey(c.Uid),
             is_anonymous = string.IsNullOrEmpty(c.Callsign) && string.IsNullOrEmpty(NormalizeUser(c.Username)),
             clientid = c.ClientId,
             ip = c.IpAddress,
@@ -457,9 +531,11 @@ app.MapPost("/api/admin/reset", async () =>
     }
     // 2) 停止采集并清空内存凭据（configured 状态必须归零，引导才能正确触发）
     collector.IsConfigured = false;
+    deviceLimit.IsConfigured = false;
     emqx.ClearCredentials();
     // 3) 清空采集器/接收器内存状态（计数器基线、聚合缓冲、计数归零）
     collector.ResetState();
+    deviceLimit.ResetState();
     topicIngest.Reset();
     // 4) 清空全部表
     db.ClearAll();
@@ -483,6 +559,7 @@ public sealed class UpdateProgressTracker
 record SetupRequest(string? Username, string? Password);
 record LoginRequest(string? Username, string? Password);
 record ConfigRequest(string? EmqxUrl, string? ApiKey, string? ApiSecret);
+record DeviceLimitRequest(int? Allowed, [property: JsonPropertyName("ban_delay_seconds")] int? BanDelaySeconds);
 record ChangePasswordRequest(string? OldPassword, string? NewPassword);
 record TopicConfigRequest(bool Enable, string? Topic, string? WebhookUrl);
 record BlacklistBanRequest(string? Who, string? Reason, string? Until);

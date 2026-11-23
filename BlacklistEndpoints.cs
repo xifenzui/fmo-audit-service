@@ -89,6 +89,10 @@ public static class BlacklistEndpoints
         {
             ok = true,
             enabled = topicIngest.IdentityControlEnabled,
+            max_devices_per_uid = settings.MaxDevicesPerUid,
+            device_ban_delay_seconds = settings.DeviceBanDelaySeconds,
+            device_limit_min = DeviceLimitPolicy.MinDevices,
+            device_limit_max = DeviceLimitPolicy.MaxDevices,
         }));
 
         // POST /api/identity-control — 设置身份控制开关（关闭 = 降级为仅标记提醒，不自动拉黑）
