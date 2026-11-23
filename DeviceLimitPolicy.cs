@@ -8,7 +8,8 @@ public static class DeviceLimitPolicy
 {
     public const int MinDevices = 1;
     public const int MaxDevices = 5;
-    public const int DefaultDevices = 3;
+    /// <summary>默认只允许 1 台，与上游「重复登录」行为一致；需要多设备由管理员显式调大。</summary>
+    public const int DefaultDevices = 1;
 
     /// <summary>立即封禁（首次发现超限即处置）</summary>
     public const int ImmediateDelaySeconds = 0;
@@ -53,9 +54,13 @@ public static class DeviceLimitPolicy
     {
         var devices = ClampDevices(allowed);
         var delay = NormalizeDelay(delaySeconds);
+        // 1 台沿用上游「UID 重复登录」的措辞，便于对照历史黑名单记录
+        var subject = devices == 1
+            ? "身份控制: UID 重复登录（仅允许 1 台设备）"
+            : $"身份控制: UID 多设备登录超限（允许 {devices} 台）";
         return delay == ImmediateDelaySeconds
-            ? $"身份控制: UID 多设备登录超限（允许 {devices} 台，立即处置）"
-            : $"身份控制: UID 多设备登录超限（允许 {devices} 台，持续 {DescribeDelay(delay)}后处置）";
+            ? subject + "，立即处置"
+            : subject + $"，持续 {DescribeDelay(delay)}后处置";
     }
 
     /// <summary>

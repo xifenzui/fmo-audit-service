@@ -1165,9 +1165,9 @@
     $('dl-range').onchange = saveDl;
     document.querySelectorAll('input[name="dl-delay"]').forEach(r => { r.onchange = saveDl; });
     $('dl-reset').onclick = () => {
-      $('dl-range').value = 3;
+      $('dl-range').value = 1;
       document.querySelectorAll('input[name="dl-delay"]').forEach(r => { r.checked = r.value === '180'; });
-      $('dl-status').textContent = '3 台';
+      $('dl-status').textContent = '1 台';
       $('dl-delay-status').textContent = dlDelayLabel(180);
       saveDl();
     };

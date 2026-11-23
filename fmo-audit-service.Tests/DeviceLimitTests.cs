@@ -21,12 +21,12 @@ public class DeviceLimitPolicyTests
         => Assert.Equal(expected, DeviceLimitPolicy.ClampDevices(input));
 
     [Theory]
-    [InlineData(null, 3)]
-    [InlineData("", 3)]
-    [InlineData("abc", 3)]
+    [InlineData(null, 1)]
+    [InlineData("", 1)]
+    [InlineData("abc", 1)]
     [InlineData("1", 1)]
     [InlineData("9", 5)]
-    public void ParseDevices_非法值回落默认3(string? raw, int expected)
+    public void ParseDevices_未设置或非法值回落默认1(string? raw, int expected)
         => Assert.Equal(expected, DeviceLimitPolicy.ParseDevices(raw));
 
     [Theory]
@@ -107,7 +107,24 @@ public class DeviceLimitPolicyTests
         Assert.Contains("持续 30 秒", reason);
 
         var immediate = DeviceLimitPolicy.BanReasonBase(1, 0);
-        Assert.Contains("允许 1 台", immediate);
+        Assert.Contains("仅允许 1 台设备", immediate);
         Assert.Contains("立即处置", immediate);
+    }
+
+    [Fact]
+    public void BanReason_单设备沿用上游重复登录措辞()
+    {
+        var reason = DeviceLimitPolicy.BanReasonBase(1, 180);
+        Assert.StartsWith("身份控制: UID 重复登录", reason);
+        Assert.Contains("持续 3 分钟后处置", reason);
+    }
+
+    [Fact]
+    public void 默认配置只允许1台设备()
+    {
+        Assert.Equal(1, DeviceLimitPolicy.DefaultDevices);
+        Assert.Equal(1, DeviceLimitPolicy.ParseDevices(null));
+        Assert.False(DeviceLimitPolicy.IsOverLimit(1, DeviceLimitPolicy.DefaultDevices));
+        Assert.True(DeviceLimitPolicy.IsOverLimit(2, DeviceLimitPolicy.DefaultDevices));
     }
 }

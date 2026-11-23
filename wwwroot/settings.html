@@ -125,16 +125,16 @@
       </div>
 
       <div class="kv" style="margin-top:14px">同一 UID 允许在线：<b id="dl-status">加载中…</b></div>
-      <div class="kv" style="line-height:1.7">同一个用户（UID 相同）最多能同时上线几台设备。超过后，需<b>持续超限</b>达到上面选择的时长，才自动拉黑该用户名下全部呼号（踢下线 + 禁连 + 留痕）；期间设备主动下线则重新计时。</div>
+      <div class="kv" style="line-height:1.7">同一个用户（UID 相同）最多能同时上线几台设备，默认 1 台（即不允许同 UID 多设备）。超过后，需<b>持续超限</b>达到上面选择的时长，才自动拉黑该用户名下全部呼号（踢下线 + 禁连 + 留痕）；期间设备主动下线则重新计时。</div>
       <div style="margin-top:10px">
-        <input type="range" id="dl-range" min="1" max="5" step="1" value="3"
+        <input type="range" id="dl-range" min="1" max="5" step="1" value="1"
                style="width:100%;max-width:340px;accent-color:#333;cursor:pointer">
         <div style="display:flex;justify-content:space-between;max-width:340px;font-size:12px;color:#999;margin-top:2px">
           <span>1 台</span><span>2 台</span><span>3 台</span><span>4 台</span><span>5 台</span>
         </div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
-        <button class="btn" id="dl-reset">恢复默认（3 台 / 3 分钟）</button>
+        <button class="btn" id="dl-reset">恢复默认（1 台 / 3 分钟）</button>
         <span id="dl-msg" class="form-msg" style="margin:0"></span>
       </div>
       <div class="form-msg" style="margin-top:8px;color:#999">拖动滑杆或切换拉黑时间后立即保存并生效；重启服务后依然保留。立即拉黑在下一次检查（≤10 秒）触发，30 秒 / 3 分钟为持续超限时长。</div>
