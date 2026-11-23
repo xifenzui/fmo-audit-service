@@ -3,7 +3,7 @@ namespace EmqxMonitor;
 /// <summary>
 /// 同 UID 多设备限制守护服务。
 ///
-/// 独立于 1 分钟统计采集，每 5 秒拉一次 EMQX 在线客户端：
+/// 独立于 1 分钟统计采集，每 10 秒拉一次 EMQX 在线客户端：
 ///  - 同一 UID 在线数超过允许值后开始计时；
 ///  - 持续达到配置的确认时长（立即 / 30 秒 / 3 分钟，默认 3 分钟）仍超限，
 ///    永久拉黑该 UID 下全部呼号（踢下线 + 禁连 + 留痕）；
@@ -14,8 +14,8 @@ namespace EmqxMonitor;
 /// </summary>
 public sealed class DeviceLimitService : BackgroundService
 {
-    /// <summary>检查周期。立即封禁最多延迟一个周期（5 秒）。</summary>
-    public static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(5);
+    /// <summary>检查周期。立即拉黑最多延迟一个周期（10 秒）；兼顾 30 秒档精度与 EMQX API 负载。</summary>
+    public static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(10);
 
     private readonly EmqxClient _emqx;
     private readonly Database _db;
