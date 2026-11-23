@@ -113,6 +113,24 @@ if (!string.IsNullOrEmpty(savedUrl) && !string.IsNullOrEmpty(savedKey) && !strin
     deviceLimit.IsConfigured = true;
 }
 
+// 修正越界/非法脏数据：手工改库把 max_devices_per_uid 写成 70 之类时，
+// 启动即归一为 1–5 并写回，避免管理页显示越界数字、也避免策略与页面不一致。
+var storedDevices = settings.StoredMaxDevicesRaw;
+if (!string.IsNullOrEmpty(storedDevices) && storedDevices != settings.MaxDevicesPerUid.ToString())
+{
+    var fixedDevices = settings.MaxDevicesPerUid;
+    settings.MaxDevicesPerUid = fixedDevices;
+    Console.WriteLine($"[DeviceLimit] max_devices_per_uid={storedDevices} 越界，已修正为 {fixedDevices} 台");
+}
+
+var storedDelay = settings.StoredBanDelayRaw;
+if (!string.IsNullOrEmpty(storedDelay) && storedDelay != settings.DeviceBanDelaySeconds.ToString())
+{
+    var fixedDelay = settings.DeviceBanDelaySeconds;
+    settings.DeviceBanDelaySeconds = fixedDelay;
+    Console.WriteLine($"[DeviceLimit] device_ban_delay_seconds={storedDelay} 非法，已修正为 {fixedDelay} 秒");
+}
+
 builder.Services.AddSingleton(db);
 builder.Services.AddSingleton(settings);
 builder.Services.AddSingleton(emqx);
@@ -243,7 +261,16 @@ app.UseAuthorization();
 var embeddedFs = new Microsoft.Extensions.FileProviders.EmbeddedFileProvider(
     typeof(Program).Assembly, "EmqxMonitor.wwwroot");
 app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = embeddedFs });
-app.UseStaticFiles(new StaticFileOptions { FileProvider = embeddedFs });
+app.UseStaticFiles(new StaticFileOptions
+{
+    FileProvider = embeddedFs,
+    // 静态资源走 ETag/Last-Modified 协商缓存：升级后浏览器不会再拿旧 app.js 配新 HTML
+    // （旧 JS 不认新页面元素，会表现为「加载中… / 保存中…」卡死或显示错值）
+    OnPrepareResponse = ctx =>
+    {
+        ctx.Context.Response.Headers["Cache-Control"] = "no-cache, must-revalidate";
+    }
+});
 
 // 客户端 IP（登录锁定用；反代场景需显式启用 trust_proxy 才信任 X-Forwarded-For）
 // 安全说明：默认直连模式用 TCP 对端 IP——客户端伪造 X-Forwarded-For 无法绕过登录锁定；
@@ -364,7 +391,10 @@ app.MapPost("/api/config/disconnect", () =>
 app.MapGet("/api/device-limit", () => Results.Json(new
 {
     ok = true,
+    // allowed 始终是 1–5 的生效值；stored_allowed 是数据库原始值，
+    // 便于页面在库里有越界脏数据（如手工改库）时提示管理员，而不是显示一个越界数字。
     allowed = settings.MaxDevicesPerUid,
+    stored_allowed = settings.StoredMaxDevicesRaw,
     ban_delay_seconds = settings.DeviceBanDelaySeconds,
     default_allowed = DeviceLimitPolicy.DefaultDevices,
     default_ban_delay_seconds = DeviceLimitPolicy.DefaultDelaySeconds,
@@ -390,6 +420,9 @@ app.MapPost("/api/device-limit", async (DeviceLimitRequest req) =>
     var oldDelay = settings.DeviceBanDelaySeconds;
     var allowed = req.Allowed.HasValue ? DeviceLimitPolicy.ClampDevices(req.Allowed.Value) : oldAllowed;
     var delay = req.BanDelaySeconds.HasValue ? DeviceLimitPolicy.NormalizeDelay(req.BanDelaySeconds.Value) : oldDelay;
+
+    if (req.Allowed.HasValue && allowed != req.Allowed.Value)
+        Console.WriteLine($"[DeviceLimit] 请求的设备数 {req.Allowed.Value} 超出 {DeviceLimitPolicy.MinDevices}–{DeviceLimitPolicy.MaxDevices}，已按 {allowed} 台保存");
 
     settings.MaxDevicesPerUid = allowed;
     settings.DeviceBanDelaySeconds = delay;

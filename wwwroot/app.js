@@ -8,9 +8,19 @@
   // ---------------- 通用 ----------------
 
   async function api(path, opts) {
-    const r = await fetch(path, opts);
-    if (r.status === 401) { location.href = 'login.html'; throw new Error('未登录'); }
-    return r.json();
+    // 15 秒超时：服务端卡住时页面不能一直停在「保存中…」
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
+    try {
+      const r = await fetch(path, Object.assign({}, opts, { signal: ctrl.signal }));
+      if (r.status === 401) { location.href = 'login.html'; throw new Error('未登录'); }
+      return await r.json();
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw new Error('请求超时（15 秒），请确认服务正常后重试');
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
     function fmtBytes(n) {
@@ -1113,11 +1123,29 @@
     // ---- 多设备登录限制（按 UID；滑杆/时机变更即保存）----
     let dlSaving = false, dlPending = false;
     const dlDelayLabel = sec => sec === 0 ? '立即拉黑' : `持续 ${sec === 180 ? '3 分钟' : sec + ' 秒'}后拉黑`;
+    // 服务端已保证 1–5，客户端再兜一层：库里被手工改成越界值（例如 70）时
+    // 不能把越界数字画到页面上，也不能让滑杆跑出轨道。
+    const DL_MIN = 1, DL_MAX = 5;
+    function clampDevices(v) {
+      const n = parseInt(v, 10);
+      if (!Number.isFinite(n)) return DL_MIN;
+      return Math.min(DL_MAX, Math.max(DL_MIN, n));
+    }
     // syncInputs=false：保存响应回来时若用户又改了控件（dlPending），不要用旧响应覆盖新选择
     function renderDl(d, syncInputs = true) {
+      const min = Number.isFinite(+d.min_allowed) ? +d.min_allowed : DL_MIN;
+      const max = Number.isFinite(+d.max_allowed) ? +d.max_allowed : DL_MAX;
+      $('dl-range').min = min;
+      $('dl-range').max = max;
       if (typeof d.allowed === 'number') {
-        if (syncInputs) $('dl-range').value = d.allowed;
-        $('dl-status').textContent = `${d.allowed} 台`;
+        const v = Math.min(max, Math.max(min, d.allowed));
+        if (syncInputs) $('dl-range').value = v;
+        $('dl-status').textContent = `${v} 台`;
+        if (d.allowed !== v) {
+          const warn = $('dl-msg');
+          warn.className = 'form-msg err';
+          warn.textContent = `服务端配置为 ${d.allowed} 台，超出 ${min}–${max} 台范围，已按 ${v} 台生效；拖动滑杆或点「恢复默认」即可修正`;
+        }
       }
       if (typeof d.ban_delay_seconds === 'number') {
         $('dl-delay-status').textContent = dlDelayLabel(d.ban_delay_seconds);
@@ -1129,7 +1157,16 @@
       }
     }
     (async () => {
-      try { renderDl(await api('api/device-limit')); } catch (e) { /* 401 */ }
+      try {
+        renderDl(await api('api/device-limit'));
+      } catch (e) {
+        if (e && e.message === '未登录') return;
+        $('dl-status').textContent = '加载失败';
+        $('dl-delay-status').textContent = '加载失败';
+        const msg = $('dl-msg');
+        msg.className = 'form-msg err';
+        msg.textContent = '读取多设备配置失败：' + (e && e.message ? e.message : e) + '（刷新页面重试）';
+      }
     })();
     async function saveDl() {
       if (dlSaving) { dlPending = true; return; }
@@ -1161,7 +1198,7 @@
         if (dlPending) { dlPending = false; saveDl(); }
       }
     }
-    $('dl-range').oninput = () => { $('dl-status').textContent = `${$('dl-range').value} 台`; };
+    $('dl-range').oninput = () => { $('dl-status').textContent = `${clampDevices($('dl-range').value)} 台`; };
     $('dl-range').onchange = saveDl;
     document.querySelectorAll('input[name="dl-delay"]').forEach(r => { r.onchange = saveDl; });
     $('dl-reset').onclick = () => {
