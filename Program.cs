@@ -374,8 +374,8 @@ app.MapGet("/api/device-limit", () => Results.Json(new
     {
         seconds = s,
         label = s == DeviceLimitPolicy.ImmediateDelaySeconds
-            ? "立即封禁"
-            : $"持续 {DeviceLimitPolicy.DescribeDelay(s)}",
+            ? "立即拉黑"
+            : $"持续 {DeviceLimitPolicy.DescribeDelay(s)}后拉黑",
     }),
     applied_allowed = deviceLimit.LastCheckAt == null ? settings.MaxDevicesPerUid : deviceLimit.LastDeviceLimit,
     applied_ban_delay_seconds = deviceLimit.LastCheckAt == null ? settings.DeviceBanDelaySeconds : deviceLimit.LastBanDelaySeconds,

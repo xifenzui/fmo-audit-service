@@ -1112,7 +1112,7 @@
 
     // ---- 多设备登录限制（按 UID；滑杆/时机变更即保存）----
     let dlSaving = false, dlPending = false;
-    const dlDelayLabel = sec => sec === 0 ? '立即封禁' : `持续 ${sec === 180 ? '3 分钟' : sec + ' 秒'}后封禁`;
+    const dlDelayLabel = sec => sec === 0 ? '立即拉黑' : `持续 ${sec === 180 ? '3 分钟' : sec + ' 秒'}后拉黑`;
     // syncInputs=false：保存响应回来时若用户又改了控件（dlPending），不要用旧响应覆盖新选择
     function renderDl(d, syncInputs = true) {
       if (typeof d.allowed === 'number') {
