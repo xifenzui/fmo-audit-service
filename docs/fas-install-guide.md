@@ -112,6 +112,7 @@ systemctl restart fmo-fas       # 重启
 |---|---|---|
 | `EMQX_MONITOR_PORT` | 9527 | HTTP 监听端口 |
 | `EMQX_MONITOR_DB` | 用户数据目录 | SQLite 数据库路径 |
+| `EMQX_MONITOR_KEYS_DIR` | 数据库同级 `keys/` | DataProtection 密钥目录（systemd 只读沙箱下必须可写，否则重启后登录失效） |
 | `EMQX_MONITOR_TRUST_PROXY` | - | 反代场景信任 `X-Forwarded-For` 计算客户端 IP（设为 1 启用） |
 | `FAS_UPDATE_URL` | `https://bg5esn.com/share/fmo/fas.json` | OTA 更新元数据地址 |
 | `EMQX_URL` | - | 命令行配置（--configure）用：EMQX 地址 |

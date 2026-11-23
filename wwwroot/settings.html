@@ -112,6 +112,36 @@
   </div>
 
   <div class="config-section">
+    <div class="config-section-title">多设备登录限制（按 UID 判定）</div>
+    <div class="config-section-body">
+      <div class="form-row">
+        <label>超限后拉黑时间</label>
+        <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:13px">
+          <label style="display:flex;gap:4px;align-items:center;font-weight:400"><input type="radio" name="dl-delay" value="0"> 立即拉黑</label>
+          <label style="display:flex;gap:4px;align-items:center;font-weight:400"><input type="radio" name="dl-delay" value="30"> 持续 30 秒后拉黑</label>
+          <label style="display:flex;gap:4px;align-items:center;font-weight:400"><input type="radio" name="dl-delay" value="180" checked> 持续 3 分钟后拉黑（默认）</label>
+        </div>
+        <div style="font-size:12px;color:#999;margin-top:4px">当前：<b id="dl-delay-status">加载中…</b></div>
+      </div>
+
+      <div class="kv" style="margin-top:14px">同一 UID 允许在线：<b id="dl-status">加载中…</b></div>
+      <div class="kv" style="line-height:1.7">同一个用户（UID 相同）最多能同时上线几台设备，默认 1 台（即不允许同 UID 多设备）。超过后，需<b>持续超限</b>达到上面选择的时长，才自动拉黑该用户名下全部呼号（踢下线 + 禁连 + 留痕）；期间设备主动下线则重新计时。</div>
+      <div style="margin-top:10px">
+        <input type="range" id="dl-range" min="1" max="5" step="1" value="1"
+               style="width:100%;max-width:340px;accent-color:#333;cursor:pointer">
+        <div style="display:flex;justify-content:space-between;max-width:340px;font-size:12px;color:#999;margin-top:2px">
+          <span>1 台</span><span>2 台</span><span>3 台</span><span>4 台</span><span>5 台</span>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
+        <button class="btn" id="dl-reset">恢复默认（1 台 / 3 分钟）</button>
+        <span id="dl-msg" class="form-msg" style="margin:0"></span>
+      </div>
+      <div class="form-msg" style="margin-top:8px;color:#999">拖动滑杆或切换拉黑时间后立即保存并生效；重启服务后依然保留。立即拉黑在下一次检查（≤10 秒）触发，30 秒 / 3 分钟为持续超限时长。</div>
+    </div>
+  </div>
+
+  <div class="config-section">
     <div class="config-section-title">兼容性自检（EMQX 版本 + API）</div>
     <div class="config-section-body">
       <div style="display:flex;gap:8px;align-items:center">
@@ -161,7 +191,7 @@
   <div class="config-section">
     <div class="config-section-title">版本与更新（OTA）</div>
     <div class="config-section-body">
-      <div class="kv">当前版本：<b id="up-current">加载中…</b></div>
+      <div class="kv">当前版本：<b id="up-current">未检查（点下方「检查更新」）</b></div>
       <div class="kv" id="up-latest-row" style="display:none"></div>
       <div class="kv" id="up-mode-row" style="display:none"></div>
       <div class="kv" id="up-docker-hint" style="display:none;color:#e65100;line-height:1.7"></div>
@@ -171,7 +201,7 @@
         <span id="up-msg" class="form-msg" style="margin:0"></span>
       </div>
       <div style="margin-top:8px">
-        <a href="https://github.com/BG5ESN/fmo-audit-service/releases" target="_blank" rel="noopener">查看版本更新说明 ↗</a>
+        <a href="https://gitee.com/bg5esn/fmo-audit-service/releases" target="_blank" rel="noopener">查看版本更新说明 ↗</a>
       </div>
       <!-- 更新进度（点击立即更新后显示） -->
       <div id="up-progress-box" style="display:none;margin-top:12px">

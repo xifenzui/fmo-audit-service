@@ -7,10 +7,24 @@
 
   // ---------------- 通用 ----------------
 
+  // 默认 15 秒超时：服务端卡住时页面不能一直停在「保存中…」；
+  // 清空数据/重置/OTA 这类重活用 opts.timeoutMs 单独放宽。
   async function api(path, opts) {
-    const r = await fetch(path, opts);
-    if (r.status === 401) { location.href = 'login.html'; throw new Error('未登录'); }
-    return r.json();
+    const timeoutMs = (opts && opts.timeoutMs) || 15000;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const req = Object.assign({}, opts, { signal: ctrl.signal });
+      delete req.timeoutMs;
+      const r = await fetch(path, req);
+      if (r.status === 401) { location.href = 'login.html'; throw new Error('未登录'); }
+      return await r.json();
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒），请确认服务正常后重试`);
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
     function fmtBytes(n) {
@@ -26,6 +40,19 @@
   // 用户显示名：呼号（UID），无 uid 时只显示呼号
   function showName(name, uid) {
     return uid ? `${esc(name)}（${esc(uid)}）` : esc(name);
+  }
+
+  // 后台/周期刷新的兜底：失败时保留上次数据，不抛未处理 Promise 异常
+  // （首屏的关键请求仍各自 try/catch 并给出可见提示）
+  function bg(fn) {
+    return function () {
+      try {
+        const r = fn.apply(null, arguments);
+        if (r && typeof r.catch === 'function') r.catch(e => console.warn('[bg]', e && e.message ? e.message : e));
+      } catch (e) {
+        console.warn('[bg]', e && e.message ? e.message : e);
+      }
+    };
   }
 
   async function refreshStatus() {
@@ -172,7 +199,12 @@
           msg2.textContent = d.error || '拉黑失败';
           $('ban-ok').disabled = false;
         }
-      } catch (e) { /* 401 已处理 */ }
+      } catch (e) {
+        if (e && e.message === '未登录') return;
+        msg2.className = 'form-msg err';
+        msg2.textContent = '拉黑失败：' + (e && e.message ? e.message : e);
+        $('ban-ok').disabled = false;
+      }
     };
   }
 
@@ -185,7 +217,10 @@
       });
       if (d.ok) { blInvalidate(); refreshAfterBl(); }
       else alert(d.error || '解封失败');
-    } catch (e) { /* 401 已处理 */ }
+    } catch (e) {
+      if (e && e.message === '未登录') return;
+      alert('解封失败：' + (e && e.message ? e.message : e));
+    }
   }
 
   // 黑名单操作后刷新当前页（各页面在 init 时赋值）
@@ -325,14 +360,14 @@
     query();
     ensureWizard();
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
     refreshAfterBl = query;
     bindBanActions($('rows'));
     // 排行榜自动刷新（30 秒；勾选"自动刷新"才刷，页面隐藏时不刷）
     setInterval(() => {
       if (document.hidden) return;
       if (!$('auto-refresh') || !$('auto-refresh').checked) return;
-      query();
+      bg(query)();
     }, 30000);
   }
 
@@ -365,9 +400,16 @@
 
     async function query() {
       const f = $('from').value, t = $('to').value;
-      const d = await api(`api/health?from=${encodeURIComponent(f)}&to=${encodeURIComponent(t)}`);
-      if (!d.ok) { alert(d.error || '查询失败'); return; }
-      drawHealth(d.rows);
+      try {
+        const d = await api(`api/health?from=${encodeURIComponent(f)}&to=${encodeURIComponent(t)}`);
+        if (!d.ok) { alert(d.error || '查询失败'); return; }
+        drawHealth(d.rows);
+      } catch (e) {
+        if (e && e.message === '未登录') return;
+        // 首屏/周期刷新失败不要抛未处理异常，给出可见提示
+        const el = $('collect-status');
+        if (el) { el.className = 'status-err'; el.textContent = '健康数据读取失败：' + (e && e.message ? e.message : e); }
+      }
     }
 
     function drawHealth(rows) {
@@ -464,7 +506,7 @@
     query();
     ensureWizard();
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
   }
 
   // ---------------- 主题统计页 ----------------
@@ -800,7 +842,7 @@
     query();
     ensureWizard();
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
     refreshAfterBl = () => { query(); loadTimeline(); };
     bindBanActions($('rows'));
     // 时间轴自动刷新（30 秒；勾选"自动刷新"才刷，页面隐藏时不刷，保持缩放/平移窗口）
@@ -823,7 +865,7 @@
 
   function initOnline() {
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
     refreshAfterBl = load;
 
     // RFC3339 → 本地 "yyyy-MM-dd HH:mm:ss"（服务器时区）
@@ -858,6 +900,7 @@
       } else {
         sum.className = '';
         sum.textContent = `在线 ${d.total} 个客户端`;
+        if (d.device_limit) sum.textContent += ` · 同一用户最多 ${d.device_limit} 台`;
         upd.textContent = `（数据更新于 ${d.updated_at || '-'}，每 60 秒采集一次）`;
         upd.style.color = '#999';
         upd.style.fontSize = '12px';
@@ -873,8 +916,14 @@
         const tr = document.createElement('tr');
         const banned = blMap && blMap[r.name];
         const name = r.name || r.clientid;   // 匿名显示 clientid
+        // 同 UID 多设备：与策略上限对比，超限行标红提示（仅展示，处置由后台按确认时长执行）
+        const multi = r.uid_online > 1;
+        const over = !!r.over_limit;
+        const badge = multi
+          ? `<span class="ban-badge" style="background:${over ? '#c62828' : '#e65100'};color:#fff">${over ? '超出上限' : `同 UID ${r.uid_online} 台`}</span>`
+          : '';
         tr.innerHTML = `
-          <td>${esc(name)}${banned ? '<span class="ban-badge">已拉黑</span>' : ''}${r.uid ? `（${esc(r.uid)}）` : ''}</td>
+          <td>${esc(name)}${r.uid ? `（${esc(r.uid)}）` : ''}${banned ? '<span class="ban-badge">已拉黑</span>' : ''}${badge ? ' ' + badge : ''}</td>
           <td class="mono">${esc(r.clientid)}</td>
           <td class="mono">${esc(r.ip || '-')}</td>
           <td title="在线时长：${esc(fmtDur(r.connected_at))}">${fmtTs(r.connected_at)}</td>
@@ -885,12 +934,16 @@
       });
     }
 
-    load();
+    load().catch(e => {
+      const sum = $('online-summary');
+      sum.className = 'status-err';
+      sum.textContent = '读取在线列表失败：' + (e && e.message ? e.message : e) + '（稍后自动重试）';
+    });
     ensureWizard();
     setInterval(() => {
       if (document.hidden) return;
       if (!$('auto-refresh') || !$('auto-refresh').checked) return;
-      load();
+      bg(load)();
     }, 30000);
     bindBanActions($('rows'));
   }
@@ -986,11 +1039,11 @@
     query();
     ensureWizard();
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
     setInterval(() => {
       if (document.hidden) return;
       if (!$('auto-refresh') || !$('auto-refresh').checked) return;
-      query();
+      bg(query)();
     }, 30000);
   }
 
@@ -1000,7 +1053,7 @@
 
   function initBlacklist() {
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
     refreshAfterBl = load;
 
     async function load() {
@@ -1053,7 +1106,11 @@
 
     $('bl-add').onclick = () => openBanModal('');
 
-    load();
+    load().catch(e => {
+      const st = $('bl-status');
+      st.className = 'status-err';
+      st.textContent = '读取黑名单失败：' + (e && e.message ? e.message : e) + '（稍后自动重试）';
+    });
     ensureWizard();
   }
 
@@ -1062,7 +1119,7 @@
   if (page === 'help.html') {
     ensureWizard();
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
   }
 
   // ---------------- 配置页 ----------------
@@ -1071,7 +1128,7 @@
 
   function initSettings() {
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
 
     // ---- 身份控制开关 ----
     (async () => {
@@ -1080,7 +1137,11 @@
         const el = $('ic-status');
         if (d.enabled) { el.className = 'status-ok'; el.textContent = '已启用（伪造即自动拉黑）'; }
         else { el.className = 'status-err'; el.textContent = '已关闭（仅记录提醒）'; }
-      } catch (e) { /* 401 */ }
+      } catch (e) {
+        const el = $('ic-status');
+        el.className = 'status-err';
+        el.textContent = '读取失败（刷新重试）';
+      }
     })();
     const setIc = async enabled => {
       const msg = $('ic-msg');
@@ -1098,10 +1159,103 @@
           el.className = enabled ? 'status-ok' : 'status-err';
           el.textContent = enabled ? '已启用（伪造即自动拉黑）' : '已关闭（仅记录提醒）';
         } else { msg.className = 'form-msg err'; msg.textContent = d.error || '保存失败'; }
-      } catch (e) { /* 401 */ }
+      } catch (e) {
+        if (e && e.message === '未登录') return;
+        msg.className = 'form-msg err';
+        msg.textContent = '保存失败：' + (e && e.message ? e.message : e);
+      }
     };
     $('ic-enable').onclick = () => setIc(true);
     $('ic-disable').onclick = () => setIc(false);
+
+    // ---- 多设备登录限制（按 UID；滑杆/时机变更即保存）----
+    let dlSaving = false, dlPending = false;
+    const dlDelayLabel = sec => sec === 0 ? '立即拉黑' : `持续 ${sec === 180 ? '3 分钟' : sec + ' 秒'}后拉黑`;
+    // 服务端已保证 1–5，客户端再兜一层：库里被手工改成越界值（例如 70）时
+    // 不能把越界数字画到页面上，也不能让滑杆跑出轨道。
+    const DL_MIN = 1, DL_MAX = 5;
+    function clampDevices(v) {
+      const n = parseInt(v, 10);
+      if (!Number.isFinite(n)) return DL_MIN;
+      return Math.min(DL_MAX, Math.max(DL_MIN, n));
+    }
+    // syncInputs=false：保存响应回来时若用户又改了控件（dlPending），不要用旧响应覆盖新选择
+    function renderDl(d, syncInputs = true) {
+      const min = Number.isFinite(+d.min_allowed) ? +d.min_allowed : DL_MIN;
+      const max = Number.isFinite(+d.max_allowed) ? +d.max_allowed : DL_MAX;
+      $('dl-range').min = min;
+      $('dl-range').max = max;
+      if (typeof d.allowed === 'number') {
+        const v = Math.min(max, Math.max(min, d.allowed));
+        if (syncInputs) $('dl-range').value = v;
+        $('dl-status').textContent = `${v} 台`;
+        if (d.allowed !== v) {
+          const warn = $('dl-msg');
+          warn.className = 'form-msg err';
+          warn.textContent = `服务端配置为 ${d.allowed} 台，超出 ${min}–${max} 台范围，已按 ${v} 台生效；拖动滑杆或点「恢复默认」即可修正`;
+        }
+      }
+      if (typeof d.ban_delay_seconds === 'number') {
+        $('dl-delay-status').textContent = dlDelayLabel(d.ban_delay_seconds);
+        if (syncInputs) {
+          document.querySelectorAll('input[name="dl-delay"]').forEach(r => {
+            r.checked = parseInt(r.value, 10) === d.ban_delay_seconds;
+          });
+        }
+      }
+    }
+    (async () => {
+      try {
+        renderDl(await api('api/device-limit'));
+      } catch (e) {
+        if (e && e.message === '未登录') return;
+        $('dl-status').textContent = '加载失败';
+        $('dl-delay-status').textContent = '加载失败';
+        const msg = $('dl-msg');
+        msg.className = 'form-msg err';
+        msg.textContent = '读取多设备配置失败：' + (e && e.message ? e.message : e) + '（刷新页面重试）';
+      }
+    })();
+    async function saveDl() {
+      if (dlSaving) { dlPending = true; return; }
+      dlSaving = true;
+      const msg = $('dl-msg');
+      msg.className = 'form-msg';
+      msg.textContent = '保存中…';
+      const allowed = parseInt($('dl-range').value, 10);
+      const checked = document.querySelector('input[name="dl-delay"]:checked');
+      const delay = checked ? parseInt(checked.value, 10) : 180;
+      try {
+        const d = await api('api/device-limit', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ allowed, ban_delay_seconds: delay })
+        });
+        if (d.ok) {
+          renderDl(d, !dlPending);
+          msg.className = 'form-msg ok';
+          msg.textContent = `已保存：允许 ${d.allowed} 台，${dlDelayLabel(d.ban_delay_seconds)}`;
+        } else {
+          msg.className = 'form-msg err';
+          msg.textContent = d.error || '保存失败';
+        }
+      } catch (e) {
+        msg.className = 'form-msg err';
+        msg.textContent = '保存失败：' + e.message;
+      } finally {
+        dlSaving = false;
+        if (dlPending) { dlPending = false; saveDl(); }
+      }
+    }
+    $('dl-range').oninput = () => { $('dl-status').textContent = `${clampDevices($('dl-range').value)} 台`; };
+    $('dl-range').onchange = saveDl;
+    document.querySelectorAll('input[name="dl-delay"]').forEach(r => { r.onchange = saveDl; });
+    $('dl-reset').onclick = () => {
+      $('dl-range').value = 1;
+      document.querySelectorAll('input[name="dl-delay"]').forEach(r => { r.checked = r.value === '180'; });
+      $('dl-status').textContent = '1 台';
+      $('dl-delay-status').textContent = dlDelayLabel(180);
+      saveDl();
+    };
 
     // ---- 版本与更新（OTA）----
     const upModeTxt = { self: '裸机/服务部署（支持自更新）', docker: 'Docker 容器（不支持自更新）', manual: '手动部署' };
@@ -1110,7 +1264,7 @@
       msg.className = 'form-msg';
       msg.textContent = '检查中…';
       try {
-        const d = await api('api/update/check');
+        const d = await api('api/update/check', { timeoutMs: 30000 });
         $('up-current').textContent = d.current;
         const lr = $('up-latest-row'), mr = $('up-mode-row'), dh = $('up-docker-hint');
         lr.style.display = '';
@@ -1129,7 +1283,11 @@
           msg.className = 'form-msg';
           msg.textContent = '已是最新版本';
         }
-      } catch (e) { /* 401 */ }
+      } catch (e) {
+        if (e && e.message === '未登录') return;
+        msg.className = 'form-msg err';
+        msg.textContent = '检查更新失败：' + (e && e.message ? e.message : e);
+      }
     }
     $('up-check').onclick = upCheck;
     $('up-apply').onclick = async () => {
@@ -1163,7 +1321,7 @@
       };
 
       try {
-        const d = await api('api/update/apply', { method: 'POST' });
+        const d = await api('api/update/apply', { method: 'POST', timeoutMs: 30000 });
         if (!d.ok) { finish('err', d.error || '启动更新失败'); return; }
       } catch (e) { finish('err', '启动更新失败（服务不可用）'); return; }
 
@@ -1453,7 +1611,7 @@
       if (!confirm('再次确认：清空后 30 天内的历史数据将全部丢失。')) return;
       msg.textContent = '正在清空…';
       try {
-        const d = await api('api/admin/clear-data', { method: 'POST' });
+        const d = await api('api/admin/clear-data', { method: 'POST', timeoutMs: 120000 });
         if (d.ok) {
           msg.className = 'form-msg ok';
           msg.textContent = '已清空（呼号增量 ' + d.cleared.minute_stats + ' / 主题 ' + d.cleared.topic_stats + ' / 健康 ' + d.cleared.health_snapshots + ' 行），从当前时刻重新统计';
@@ -1471,7 +1629,7 @@
       if (!confirm('最后一次确认：所有历史数据（30 天）将永久丢失。')) return;
       msg.textContent = '正在重置…';
       try {
-        const d = await api('api/admin/reset', { method: 'POST' });
+        const d = await api('api/admin/reset', { method: 'POST', timeoutMs: 120000 });
         if (d.ok) {
           msg.textContent = '重置完成，正在跳转首次设置…';
           setTimeout(() => { location.href = 'setup.html'; }, 800);

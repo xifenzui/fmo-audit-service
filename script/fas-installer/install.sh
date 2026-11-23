@@ -135,6 +135,7 @@ ExecStart=$INSTALL_DIR/fmo-audit-service
 WorkingDirectory=$INSTALL_DIR
 Environment=EMQX_MONITOR_PORT=9527
 Environment=EMQX_MONITOR_DB=$INSTALL_DIR/fmo-audit-service.db
+Environment=EMQX_MONITOR_KEYS_DIR=$CACHE_DIR/keys
 Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=$CACHE_DIR
 # on-failure + 自动重启：OTA 更新时进程退出即自动拉起新版本
 Restart=on-failure

@@ -1,10 +1,12 @@
 using EmqxMonitor;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.DataProtection;
 using System.Globalization;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 // ---- CLI 命令：--check 检查更新 / --update 执行更新（手动升级，替换后提示重启服务）----
 if (args.Contains("--check") || args.Contains("--update"))
@@ -63,6 +65,26 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
     ContentRootPath = AppContext.BaseDirectory
 });
 builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+
+// DataProtection 密钥持久化：systemd 的 ProtectHome=true / ProtectSystem=strict 下
+// 默认 ~/.aspnet/DataProtection-Keys 不可写，重启后登录 Cookie 全部失效。
+// 优先用 EMQX_MONITOR_KEYS_DIR（install.sh 指向可写的缓存目录），否则放数据库同级的 keys/。
+var keysDir = Environment.GetEnvironmentVariable("EMQX_MONITOR_KEYS_DIR");
+if (string.IsNullOrWhiteSpace(keysDir))
+    keysDir = Path.Combine(Path.GetDirectoryName(dbPath) ?? ".", "keys");
+try
+{
+    Directory.CreateDirectory(keysDir);
+    builder.Services.AddDataProtection()
+        .SetApplicationName("fmo-audit-service")
+        .PersistKeysToFileSystem(new DirectoryInfo(keysDir));
+    Console.WriteLine($"[DataProtection] 密钥目录: {keysDir}");
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"[DataProtection] 密钥目录不可用（{keysDir}）：{ex.Message}");
+    Console.Error.WriteLine("[DataProtection] 已回退默认位置——若服务处于只读沙箱，重启后登录会失效");
+}
 // 全局请求体上限 1MB：所有 POST 端点 body 都很小，防 ingest webhook 超大 body 内存炸弹（Kestrel 默认 30MB）
 builder.Services.Configure<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>(o =>
     o.Limits.MaxRequestBodySize = 1_048_576);
@@ -75,6 +97,7 @@ var emqx = new EmqxClient();
 var auth = new AuthService(db);
 var health = new HostHealthCollector();
 var collector = new CollectorService(emqx, db, health, loggerFactory.CreateLogger<CollectorService>());
+var deviceLimit = new DeviceLimitService(emqx, db, settings, loggerFactory.CreateLogger<DeviceLimitService>());
 var topicIngest = new TopicIngestService(db);
 // 身份控制开关默认启用（最高保护）；从持久化配置恢复
 topicIngest.IdentityControlEnabled = settings.IdentityControlEnabled;
@@ -87,6 +110,25 @@ if (!string.IsNullOrEmpty(savedUrl) && !string.IsNullOrEmpty(savedKey) && !strin
 {
     emqx.SetCredentials(savedUrl, $"{savedKey}:{savedSecret}");
     collector.IsConfigured = true;
+    deviceLimit.IsConfigured = true;
+}
+
+// 修正越界/非法脏数据：手工改库把 max_devices_per_uid 写成 70 之类时，
+// 启动即归一为 1–5 并写回，避免管理页显示越界数字、也避免策略与页面不一致。
+var storedDevices = settings.StoredMaxDevicesRaw;
+if (!string.IsNullOrEmpty(storedDevices) && storedDevices != settings.MaxDevicesPerUid.ToString())
+{
+    var fixedDevices = settings.MaxDevicesPerUid;
+    settings.MaxDevicesPerUid = fixedDevices;
+    Console.WriteLine($"[DeviceLimit] max_devices_per_uid={storedDevices} 越界，已修正为 {fixedDevices} 台");
+}
+
+var storedDelay = settings.StoredBanDelayRaw;
+if (!string.IsNullOrEmpty(storedDelay) && storedDelay != settings.DeviceBanDelaySeconds.ToString())
+{
+    var fixedDelay = settings.DeviceBanDelaySeconds;
+    settings.DeviceBanDelaySeconds = fixedDelay;
+    Console.WriteLine($"[DeviceLimit] device_ban_delay_seconds={storedDelay} 非法，已修正为 {fixedDelay} 秒");
 }
 
 builder.Services.AddSingleton(db);
@@ -96,6 +138,8 @@ builder.Services.AddSingleton(auth);
 builder.Services.AddSingleton(health);
 builder.Services.AddSingleton(collector);
 builder.Services.AddHostedService(sp => sp.GetRequiredService<CollectorService>());
+builder.Services.AddSingleton(deviceLimit);
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceLimitService>());
 builder.Services.AddSingleton(topicIngest);
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TopicIngestService>());
 AuditMailOptions? auditMailOptions = null;
@@ -217,7 +261,16 @@ app.UseAuthorization();
 var embeddedFs = new Microsoft.Extensions.FileProviders.EmbeddedFileProvider(
     typeof(Program).Assembly, "EmqxMonitor.wwwroot");
 app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = embeddedFs });
-app.UseStaticFiles(new StaticFileOptions { FileProvider = embeddedFs });
+app.UseStaticFiles(new StaticFileOptions
+{
+    FileProvider = embeddedFs,
+    // 静态资源走 ETag/Last-Modified 协商缓存：升级后浏览器不会再拿旧 app.js 配新 HTML
+    // （旧 JS 不认新页面元素，会表现为「加载中… / 保存中…」卡死或显示错值）
+    OnPrepareResponse = ctx =>
+    {
+        ctx.Context.Response.Headers["Cache-Control"] = "no-cache, must-revalidate";
+    }
+});
 
 // 客户端 IP（登录锁定用；反代场景需显式启用 trust_proxy 才信任 X-Forwarded-For）
 // 安全说明：默认直连模式用 TCP 对端 IP——客户端伪造 X-Forwarded-For 无法绕过登录锁定；
@@ -250,6 +303,8 @@ app.MapGet("/api/status", () => Results.Json(new
     last_collect_ok = collector.LastCollectOk,
     last_error = collector.LastError,
     online_clients = collector.LastClientCount,
+    max_devices_per_uid = settings.MaxDevicesPerUid,
+    device_ban_delay_seconds = settings.DeviceBanDelaySeconds,
 }));
 
 app.MapPost("/api/setup", (SetupRequest req) =>
@@ -315,16 +370,83 @@ app.MapPost("/api/config", async (ConfigRequest req) =>
     settings.EmqxApiSecret = req.ApiSecret.Trim();
     settings.WizardDone = true;   // EMQX 连接成功 = 首次引导完成
     collector.IsConfigured = true;
+    deviceLimit.IsConfigured = true;
+    deviceLimit.ResetState();
     return Results.Json(new { ok = true });
 });
 
 app.MapPost("/api/config/disconnect", () =>
 {
     collector.IsConfigured = false;
+    deviceLimit.IsConfigured = false;
+    deviceLimit.ResetState();
     settings.EmqxUrl = "";
     settings.EmqxApiKey = "";
     settings.EmqxApiSecret = "";
     return Results.Json(new { ok = true });
+});
+
+// ---- 同 UID 多设备限制 API ----
+
+app.MapGet("/api/device-limit", () => Results.Json(new
+{
+    ok = true,
+    // allowed 始终是 1–5 的生效值；stored_allowed 是数据库原始值，
+    // 便于页面在库里有越界脏数据（如手工改库）时提示管理员，而不是显示一个越界数字。
+    allowed = settings.MaxDevicesPerUid,
+    stored_allowed = settings.StoredMaxDevicesRaw,
+    ban_delay_seconds = settings.DeviceBanDelaySeconds,
+    default_allowed = DeviceLimitPolicy.DefaultDevices,
+    default_ban_delay_seconds = DeviceLimitPolicy.DefaultDelaySeconds,
+    min_allowed = DeviceLimitPolicy.MinDevices,
+    max_allowed = DeviceLimitPolicy.MaxDevices,
+    delay_options = DeviceLimitPolicy.DelayOptions.Select(s => new
+    {
+        seconds = s,
+        label = s == DeviceLimitPolicy.ImmediateDelaySeconds
+            ? "立即拉黑"
+            : $"持续 {DeviceLimitPolicy.DescribeDelay(s)}后拉黑",
+    }),
+    applied_allowed = deviceLimit.LastCheckAt == null ? settings.MaxDevicesPerUid : deviceLimit.LastDeviceLimit,
+    applied_ban_delay_seconds = deviceLimit.LastCheckAt == null ? settings.DeviceBanDelaySeconds : deviceLimit.LastBanDelaySeconds,
+    last_check_at = deviceLimit.LastCheckAt?.ToString("yyyy-MM-dd HH:mm:ss"),
+    last_error = deviceLimit.LastError,
+    uids = deviceLimit.LastOverLimitUids.Select(kv => new { uid = kv.Key, online = kv.Value }),
+}));
+
+app.MapPost("/api/device-limit", async (DeviceLimitRequest req) =>
+{
+    var oldAllowed = settings.MaxDevicesPerUid;
+    var oldDelay = settings.DeviceBanDelaySeconds;
+    var allowed = req.Allowed.HasValue ? DeviceLimitPolicy.ClampDevices(req.Allowed.Value) : oldAllowed;
+    var delay = req.BanDelaySeconds.HasValue ? DeviceLimitPolicy.NormalizeDelay(req.BanDelaySeconds.Value) : oldDelay;
+
+    if (req.Allowed.HasValue && allowed != req.Allowed.Value)
+        Console.WriteLine($"[DeviceLimit] 请求的设备数 {req.Allowed.Value} 超出 {DeviceLimitPolicy.MinDevices}–{DeviceLimitPolicy.MaxDevices}，已按 {allowed} 台保存");
+
+    settings.MaxDevicesPerUid = allowed;
+    settings.DeviceBanDelaySeconds = delay;
+
+    // 保存后立刻按新策略检查一次；EMQX 暂时不可用也不影响配置落库
+    try
+    {
+        await deviceLimit.CheckNowAsync();
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"[DeviceLimit] 保存后立即检查失败: {ex.Message}");
+    }
+
+    return Results.Json(new
+    {
+        ok = true,
+        allowed,
+        ban_delay_seconds = delay,
+        clamped = req.Allowed.HasValue && allowed != req.Allowed.Value,
+        delay_clamped = req.BanDelaySeconds.HasValue && delay != req.BanDelaySeconds.Value,
+        min_allowed = DeviceLimitPolicy.MinDevices,
+        max_allowed = DeviceLimitPolicy.MaxDevices,
+    });
 });
 
 // ---- 排行榜 API ----
@@ -397,18 +519,24 @@ app.MapGet("/api/check", async () =>
 app.MapGet("/api/online", () =>
 {
     var list = collector.LastClients;
+    var uidOnline = deviceLimit.LastUidOnline;
+    var overLimit = deviceLimit.LastOverLimitUids;
     return Results.Json(new
     {
         ok = true,
         collecting = collector.IsConfigured,
         // 数据新鲜度：采集时间（本地）
         updated_at = collector.LastClientsAt?.ToString("yyyy-MM-dd HH:mm:ss"),
+        device_limit = deviceLimit.LastCheckAt == null ? settings.MaxDevicesPerUid : deviceLimit.LastDeviceLimit,
+        device_limit_checked_at = deviceLimit.LastCheckAt?.ToString("yyyy-MM-dd HH:mm:ss"),
         total = list.Count,
         rows = list.Select(c => new
         {
             // 呼号优先 client_attrs.callsign；username "undefined"（Erlang atom 序列化）归一为 null；都没有 → 匿名
             name = c.Callsign ?? NormalizeUser(c.Username),
             uid = c.Uid,
+            uid_online = string.IsNullOrEmpty(c.Uid) ? (int?)null : uidOnline.GetValueOrDefault(c.Uid),
+            over_limit = !string.IsNullOrEmpty(c.Uid) && overLimit.ContainsKey(c.Uid),
             is_anonymous = string.IsNullOrEmpty(c.Callsign) && string.IsNullOrEmpty(NormalizeUser(c.Username)),
             clientid = c.ClientId,
             ip = c.IpAddress,
@@ -457,9 +585,11 @@ app.MapPost("/api/admin/reset", async () =>
     }
     // 2) 停止采集并清空内存凭据（configured 状态必须归零，引导才能正确触发）
     collector.IsConfigured = false;
+    deviceLimit.IsConfigured = false;
     emqx.ClearCredentials();
     // 3) 清空采集器/接收器内存状态（计数器基线、聚合缓冲、计数归零）
     collector.ResetState();
+    deviceLimit.ResetState();
     topicIngest.Reset();
     // 4) 清空全部表
     db.ClearAll();
@@ -483,6 +613,7 @@ public sealed class UpdateProgressTracker
 record SetupRequest(string? Username, string? Password);
 record LoginRequest(string? Username, string? Password);
 record ConfigRequest(string? EmqxUrl, string? ApiKey, string? ApiSecret);
+record DeviceLimitRequest(int? Allowed, [property: JsonPropertyName("ban_delay_seconds")] int? BanDelaySeconds);
 record ChangePasswordRequest(string? OldPassword, string? NewPassword);
 record TopicConfigRequest(bool Enable, string? Topic, string? WebhookUrl);
 record BlacklistBanRequest(string? Who, string? Reason, string? Until);

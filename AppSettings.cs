@@ -25,6 +25,27 @@ public class AppSettings
         set => _db.SetSetting("identity_control", value ? "1" : "0");
     }
 
+    // ---- 同 UID 多设备限制 ----
+    /// <summary>同一 UID 允许同时在线的设备数（1–5，默认 3）</summary>
+    public int MaxDevicesPerUid
+    {
+        get => DeviceLimitPolicy.ParseDevices(_db.GetSetting("max_devices_per_uid"));
+        set => _db.SetSetting("max_devices_per_uid", DeviceLimitPolicy.ClampDevices(value).ToString());
+    }
+
+    /// <summary>数据库里的原始值（不做范围修正），仅供管理页提示越界脏数据</summary>
+    public string? StoredMaxDevicesRaw => _db.GetSetting("max_devices_per_uid");
+
+    /// <summary>拉黑时间原始值（不做归一），仅供启动时校验脏数据</summary>
+    public string? StoredBanDelayRaw => _db.GetSetting("device_ban_delay_seconds");
+
+    /// <summary>超限后持续多久才自动拉黑（秒）：0=立即，30=30 秒，180=3 分钟（默认）</summary>
+    public int DeviceBanDelaySeconds
+    {
+        get => DeviceLimitPolicy.ParseDelay(_db.GetSetting("device_ban_delay_seconds"));
+        set => _db.SetSetting("device_ban_delay_seconds", DeviceLimitPolicy.NormalizeDelay(value).ToString());
+    }
+
     public bool TrustProxy
     {
         get => _db.GetSetting("trust_proxy") == "1";
