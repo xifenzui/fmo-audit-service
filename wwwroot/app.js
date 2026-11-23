@@ -1113,16 +1113,19 @@
     // ---- 多设备登录限制（按 UID；滑杆/时机变更即保存）----
     let dlSaving = false, dlPending = false;
     const dlDelayLabel = sec => sec === 0 ? '立即封禁' : `持续 ${sec === 180 ? '3 分钟' : sec + ' 秒'}后封禁`;
-    function renderDl(d) {
+    // syncInputs=false：保存响应回来时若用户又改了控件（dlPending），不要用旧响应覆盖新选择
+    function renderDl(d, syncInputs = true) {
       if (typeof d.allowed === 'number') {
-        $('dl-range').value = d.allowed;
+        if (syncInputs) $('dl-range').value = d.allowed;
         $('dl-status').textContent = `${d.allowed} 台`;
       }
       if (typeof d.ban_delay_seconds === 'number') {
         $('dl-delay-status').textContent = dlDelayLabel(d.ban_delay_seconds);
-        document.querySelectorAll('input[name="dl-delay"]').forEach(r => {
-          r.checked = parseInt(r.value, 10) === d.ban_delay_seconds;
-        });
+        if (syncInputs) {
+          document.querySelectorAll('input[name="dl-delay"]').forEach(r => {
+            r.checked = parseInt(r.value, 10) === d.ban_delay_seconds;
+          });
+        }
       }
     }
     (async () => {
@@ -1143,7 +1146,7 @@
           body: JSON.stringify({ allowed, ban_delay_seconds: delay })
         });
         if (d.ok) {
-          renderDl(d);
+          renderDl(d, !dlPending);
           msg.className = 'form-msg ok';
           msg.textContent = `已保存：允许 ${d.allowed} 台，${dlDelayLabel(d.ban_delay_seconds)}`;
         } else {

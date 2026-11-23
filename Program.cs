@@ -1,6 +1,7 @@
 using EmqxMonitor;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.DataProtection;
 using System.Globalization;
 using System.Security.Claims;
 using System.Text;
@@ -64,6 +65,26 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
     ContentRootPath = AppContext.BaseDirectory
 });
 builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+
+// DataProtection 密钥持久化：systemd 的 ProtectHome=true / ProtectSystem=strict 下
+// 默认 ~/.aspnet/DataProtection-Keys 不可写，重启后登录 Cookie 全部失效。
+// 优先用 EMQX_MONITOR_KEYS_DIR（install.sh 指向可写的缓存目录），否则放数据库同级的 keys/。
+var keysDir = Environment.GetEnvironmentVariable("EMQX_MONITOR_KEYS_DIR");
+if (string.IsNullOrWhiteSpace(keysDir))
+    keysDir = Path.Combine(Path.GetDirectoryName(dbPath) ?? ".", "keys");
+try
+{
+    Directory.CreateDirectory(keysDir);
+    builder.Services.AddDataProtection()
+        .SetApplicationName("fmo-audit-service")
+        .PersistKeysToFileSystem(new DirectoryInfo(keysDir));
+    Console.WriteLine($"[DataProtection] 密钥目录: {keysDir}");
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"[DataProtection] 密钥目录不可用（{keysDir}）：{ex.Message}");
+    Console.Error.WriteLine("[DataProtection] 已回退默认位置——若服务处于只读沙箱，重启后登录会失效");
+}
 // 全局请求体上限 1MB：所有 POST 端点 body 都很小，防 ingest webhook 超大 body 内存炸弹（Kestrel 默认 30MB）
 builder.Services.Configure<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>(o =>
     o.Limits.MaxRequestBodySize = 1_048_576);
