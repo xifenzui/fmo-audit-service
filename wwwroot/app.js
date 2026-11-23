@@ -7,16 +7,20 @@
 
   // ---------------- 通用 ----------------
 
+  // 默认 15 秒超时：服务端卡住时页面不能一直停在「保存中…」；
+  // 清空数据/重置/OTA 这类重活用 opts.timeoutMs 单独放宽。
   async function api(path, opts) {
-    // 15 秒超时：服务端卡住时页面不能一直停在「保存中…」
+    const timeoutMs = (opts && opts.timeoutMs) || 15000;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 15000);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const r = await fetch(path, Object.assign({}, opts, { signal: ctrl.signal }));
+      const req = Object.assign({}, opts, { signal: ctrl.signal });
+      delete req.timeoutMs;
+      const r = await fetch(path, req);
       if (r.status === 401) { location.href = 'login.html'; throw new Error('未登录'); }
       return await r.json();
     } catch (e) {
-      if (e && e.name === 'AbortError') throw new Error('请求超时（15 秒），请确认服务正常后重试');
+      if (e && e.name === 'AbortError') throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒），请确认服务正常后重试`);
       throw e;
     } finally {
       clearTimeout(timer);
@@ -36,6 +40,19 @@
   // 用户显示名：呼号（UID），无 uid 时只显示呼号
   function showName(name, uid) {
     return uid ? `${esc(name)}（${esc(uid)}）` : esc(name);
+  }
+
+  // 后台/周期刷新的兜底：失败时保留上次数据，不抛未处理 Promise 异常
+  // （首屏的关键请求仍各自 try/catch 并给出可见提示）
+  function bg(fn) {
+    return function () {
+      try {
+        const r = fn.apply(null, arguments);
+        if (r && typeof r.catch === 'function') r.catch(e => console.warn('[bg]', e && e.message ? e.message : e));
+      } catch (e) {
+        console.warn('[bg]', e && e.message ? e.message : e);
+      }
+    };
   }
 
   async function refreshStatus() {
@@ -182,7 +199,12 @@
           msg2.textContent = d.error || '拉黑失败';
           $('ban-ok').disabled = false;
         }
-      } catch (e) { /* 401 已处理 */ }
+      } catch (e) {
+        if (e && e.message === '未登录') return;
+        msg2.className = 'form-msg err';
+        msg2.textContent = '拉黑失败：' + (e && e.message ? e.message : e);
+        $('ban-ok').disabled = false;
+      }
     };
   }
 
@@ -195,7 +217,10 @@
       });
       if (d.ok) { blInvalidate(); refreshAfterBl(); }
       else alert(d.error || '解封失败');
-    } catch (e) { /* 401 已处理 */ }
+    } catch (e) {
+      if (e && e.message === '未登录') return;
+      alert('解封失败：' + (e && e.message ? e.message : e));
+    }
   }
 
   // 黑名单操作后刷新当前页（各页面在 init 时赋值）
@@ -335,14 +360,14 @@
     query();
     ensureWizard();
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
     refreshAfterBl = query;
     bindBanActions($('rows'));
     // 排行榜自动刷新（30 秒；勾选"自动刷新"才刷，页面隐藏时不刷）
     setInterval(() => {
       if (document.hidden) return;
       if (!$('auto-refresh') || !$('auto-refresh').checked) return;
-      query();
+      bg(query)();
     }, 30000);
   }
 
@@ -375,9 +400,16 @@
 
     async function query() {
       const f = $('from').value, t = $('to').value;
-      const d = await api(`api/health?from=${encodeURIComponent(f)}&to=${encodeURIComponent(t)}`);
-      if (!d.ok) { alert(d.error || '查询失败'); return; }
-      drawHealth(d.rows);
+      try {
+        const d = await api(`api/health?from=${encodeURIComponent(f)}&to=${encodeURIComponent(t)}`);
+        if (!d.ok) { alert(d.error || '查询失败'); return; }
+        drawHealth(d.rows);
+      } catch (e) {
+        if (e && e.message === '未登录') return;
+        // 首屏/周期刷新失败不要抛未处理异常，给出可见提示
+        const el = $('collect-status');
+        if (el) { el.className = 'status-err'; el.textContent = '健康数据读取失败：' + (e && e.message ? e.message : e); }
+      }
     }
 
     function drawHealth(rows) {
@@ -474,7 +506,7 @@
     query();
     ensureWizard();
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
   }
 
   // ---------------- 主题统计页 ----------------
@@ -810,7 +842,7 @@
     query();
     ensureWizard();
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
     refreshAfterBl = () => { query(); loadTimeline(); };
     bindBanActions($('rows'));
     // 时间轴自动刷新（30 秒；勾选"自动刷新"才刷，页面隐藏时不刷，保持缩放/平移窗口）
@@ -833,7 +865,7 @@
 
   function initOnline() {
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
     refreshAfterBl = load;
 
     // RFC3339 → 本地 "yyyy-MM-dd HH:mm:ss"（服务器时区）
@@ -902,12 +934,16 @@
       });
     }
 
-    load();
+    load().catch(e => {
+      const sum = $('online-summary');
+      sum.className = 'status-err';
+      sum.textContent = '读取在线列表失败：' + (e && e.message ? e.message : e) + '（稍后自动重试）';
+    });
     ensureWizard();
     setInterval(() => {
       if (document.hidden) return;
       if (!$('auto-refresh') || !$('auto-refresh').checked) return;
-      load();
+      bg(load)();
     }, 30000);
     bindBanActions($('rows'));
   }
@@ -1003,11 +1039,11 @@
     query();
     ensureWizard();
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
     setInterval(() => {
       if (document.hidden) return;
       if (!$('auto-refresh') || !$('auto-refresh').checked) return;
-      query();
+      bg(query)();
     }, 30000);
   }
 
@@ -1017,7 +1053,7 @@
 
   function initBlacklist() {
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
     refreshAfterBl = load;
 
     async function load() {
@@ -1070,7 +1106,11 @@
 
     $('bl-add').onclick = () => openBanModal('');
 
-    load();
+    load().catch(e => {
+      const st = $('bl-status');
+      st.className = 'status-err';
+      st.textContent = '读取黑名单失败：' + (e && e.message ? e.message : e) + '（稍后自动重试）';
+    });
     ensureWizard();
   }
 
@@ -1079,7 +1119,7 @@
   if (page === 'help.html') {
     ensureWizard();
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
   }
 
   // ---------------- 配置页 ----------------
@@ -1088,7 +1128,7 @@
 
   function initSettings() {
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(bg(refreshStatus), 30000);
 
     // ---- 身份控制开关 ----
     (async () => {
@@ -1097,7 +1137,11 @@
         const el = $('ic-status');
         if (d.enabled) { el.className = 'status-ok'; el.textContent = '已启用（伪造即自动拉黑）'; }
         else { el.className = 'status-err'; el.textContent = '已关闭（仅记录提醒）'; }
-      } catch (e) { /* 401 */ }
+      } catch (e) {
+        const el = $('ic-status');
+        el.className = 'status-err';
+        el.textContent = '读取失败（刷新重试）';
+      }
     })();
     const setIc = async enabled => {
       const msg = $('ic-msg');
@@ -1115,7 +1159,11 @@
           el.className = enabled ? 'status-ok' : 'status-err';
           el.textContent = enabled ? '已启用（伪造即自动拉黑）' : '已关闭（仅记录提醒）';
         } else { msg.className = 'form-msg err'; msg.textContent = d.error || '保存失败'; }
-      } catch (e) { /* 401 */ }
+      } catch (e) {
+        if (e && e.message === '未登录') return;
+        msg.className = 'form-msg err';
+        msg.textContent = '保存失败：' + (e && e.message ? e.message : e);
+      }
     };
     $('ic-enable').onclick = () => setIc(true);
     $('ic-disable').onclick = () => setIc(false);
@@ -1216,7 +1264,7 @@
       msg.className = 'form-msg';
       msg.textContent = '检查中…';
       try {
-        const d = await api('api/update/check');
+        const d = await api('api/update/check', { timeoutMs: 30000 });
         $('up-current').textContent = d.current;
         const lr = $('up-latest-row'), mr = $('up-mode-row'), dh = $('up-docker-hint');
         lr.style.display = '';
@@ -1235,7 +1283,11 @@
           msg.className = 'form-msg';
           msg.textContent = '已是最新版本';
         }
-      } catch (e) { /* 401 */ }
+      } catch (e) {
+        if (e && e.message === '未登录') return;
+        msg.className = 'form-msg err';
+        msg.textContent = '检查更新失败：' + (e && e.message ? e.message : e);
+      }
     }
     $('up-check').onclick = upCheck;
     $('up-apply').onclick = async () => {
@@ -1269,7 +1321,7 @@
       };
 
       try {
-        const d = await api('api/update/apply', { method: 'POST' });
+        const d = await api('api/update/apply', { method: 'POST', timeoutMs: 30000 });
         if (!d.ok) { finish('err', d.error || '启动更新失败'); return; }
       } catch (e) { finish('err', '启动更新失败（服务不可用）'); return; }
 
@@ -1559,7 +1611,7 @@
       if (!confirm('再次确认：清空后 30 天内的历史数据将全部丢失。')) return;
       msg.textContent = '正在清空…';
       try {
-        const d = await api('api/admin/clear-data', { method: 'POST' });
+        const d = await api('api/admin/clear-data', { method: 'POST', timeoutMs: 120000 });
         if (d.ok) {
           msg.className = 'form-msg ok';
           msg.textContent = '已清空（呼号增量 ' + d.cleared.minute_stats + ' / 主题 ' + d.cleared.topic_stats + ' / 健康 ' + d.cleared.health_snapshots + ' 行），从当前时刻重新统计';
@@ -1577,7 +1629,7 @@
       if (!confirm('最后一次确认：所有历史数据（30 天）将永久丢失。')) return;
       msg.textContent = '正在重置…';
       try {
-        const d = await api('api/admin/reset', { method: 'POST' });
+        const d = await api('api/admin/reset', { method: 'POST', timeoutMs: 120000 });
         if (d.ok) {
           msg.textContent = '重置完成，正在跳转首次设置…';
           setTimeout(() => { location.href = 'setup.html'; }, 800);
